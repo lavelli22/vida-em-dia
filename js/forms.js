@@ -1,5 +1,5 @@
 // Formulários e ações que gravam. Cada ação oferece "Desfazer".
-import { D, get, commit, save, remove, uid } from './db.js';
+import { D, get, commit, save, saveSettings, remove, uid } from './db.js';
 import { addDays, diffDays, nextDate, stepMonths, split, itemTotal, sum, toBuy, wishPlan, STEP } from './calc.js';
 import { form, ask, sheet, toast, fail, today, esc, money, fDate, plural, $ } from './ui.js';
 
@@ -101,16 +101,43 @@ export function txForm(rec, preset = {}) {
     { k: 'amount', label: 'Valor', type: 'money', required: true, hint: rec ? '' : 'Em compra parcelada, digite o valor total.' },
     { k: 'desc', label: 'Descrição', type: 'text', ph: 'Ex.: padaria' },
     { k: 'cat', label: 'Categoria', type: 'select', options: CATS, def: 'Outros', required: true, show: v => !isIn(v) }, { k: 'catIn', label: 'Categoria', type: 'select', options: CATS_IN, def: 'Outros', required: true, show: isIn },
-    { k: 'date', label: 'Data', type: 'date', required: true, def: today }, { k: 'method', label: 'Forma', type: 'select', options: PAY },
+    { k: 'date', label: 'Data', type: 'date', required: true, def: today }, { k: 'method', label: 'Forma', type: 'select', options: PAY }, { k: 'bank', label: 'Banco ou cartão', type: 'text', ph: 'Ex.: Nubank' },
     ...(rec ? [] : [{ k: 'parts', label: 'Parcelas', type: 'number', int: true, min: 1, max: 72, ph: '1', show: v => !isIn(v), hint: 'Cada parcela entra no seu mês, começando na data acima.' }])],
   onSave: async v => {
-    const n = v.parts || 1, base = { kind: v.kind, desc: v.desc, cat: isIn(v) ? v.catIn : v.cat, method: v.method };
+    const n = v.parts || 1, base = { kind: v.kind, desc: v.desc, cat: isIn(v) ? v.catIn : v.cat, method: v.method, bank: bankName(v.bank) };
     if (n > v.amount) { toast('O valor é pequeno demais para tantas parcelas.'); return false; }
-    if (rec) { await save('tx', { ...rec, ...base, amount: v.amount, date: v.date }); return toast('Lançamento salvo'); }
+    if (rec) { await save('tx', { ...rec, ...base, amount: v.amount, date: v.date });
+      const rest = rec.group ? D.tx.filter(x => x.group === rec.group && x.id !== rec.id) : [];
+      if (rest.length) await commit(rest.map(x => ['tx', { ...x, bank: base.bank }]));
+      return toast('Lançamento salvo'); }
     const group = n > 1 ? uid() : null;
     undoToast(n > 1 ? `${n} parcelas lançadas` : 'Lançado', await commit(split(v.amount, n).map((amount, i) => ['tx', { ...base, amount, date: i ? stepMonths(v.date, i, +v.date.slice(8)) : v.date, group, part: n > 1 ? i + 1 : null, parts: n > 1 ? n : null }])));
   } });
 }
+// Junta "nubank" e "Nubank" no mesmo banco.
+export const bankNames = () => [...new Set([...Object.keys(D.settings.banks || {}), ...D.tx.map(t => t.bank).filter(Boolean)])].sort();
+const bankName = s => { const t = (s || '').trim(); return bankNames().find(b => b.toLowerCase() === t.toLowerCase()) || t || null; };
+// Compra que já está sendo paga: lança só as parcelas que faltam.
+export function partsForm() {
+  form({ title: 'Compra parcelada no cartão', values: {}, fields: [
+    { k: 'desc', label: 'O que comprou', type: 'text', required: true, ph: 'Ex.: notebook' }, { k: 'bank', label: 'Banco ou cartão', type: 'text', required: true, ph: 'Ex.: Nubank' },
+    { k: 'amount', label: 'Valor de cada parcela', type: 'money', required: true },
+    { k: 'parts', label: 'Total de parcelas', type: 'number', int: true, required: true, min: 1, max: 72 },
+    { k: 'part', label: 'Próxima parcela a pagar (número)', type: 'number', int: true, required: true, min: 1, max: 72, def: 1 },
+    { k: 'date', label: 'Vencimento dessa parcela', type: 'date', required: true, def: today }],
+  onSave: async v => {
+    if (v.part > v.parts) { toast('A próxima parcela não pode passar do total.'); return false; }
+    const group = uid(), bank = bankName(v.bank);
+    undoToast('Parcelas lançadas', await commit(Array.from({ length: v.parts - v.part + 1 }, (_, i) => ['tx', { kind: 'saida', amount: v.amount, desc: v.desc, cat: 'Outros', method: 'Crédito', bank, date: i ? stepMonths(v.date, i, +v.date.slice(8)) : v.date, group, part: v.part + i, parts: v.parts }])));
+  } });
+}
+export function bankForm(name) {
+  form({ title: name ? 'Saldo: ' + name : 'Adicionar banco', values: { name, balance: D.settings.banks?.[name] }, fields: [
+    ...(name ? [] : [{ k: 'name', label: 'Banco', type: 'text', required: true, ph: 'Ex.: Itaú' }]),
+    { k: 'balance', label: 'Saldo que você tem hoje', type: 'money' }],
+  onSave: async v => { await saveSettings({ banks: { ...D.settings.banks, [name || bankName(v.name)]: v.balance } }); toast('Banco salvo'); } });
+}
+
 function delTx(rec) {
   const all = rec.group ? D.tx.filter(t => t.group === rec.group) : [rec];
   return new Promise(ok => {
@@ -127,12 +154,12 @@ export function marketForm(rec) {
     onSave: async v => { await save('market', { ...rec, ...v }); } });
 }
 // "2 leite" vira quantidade 2 e item leite.
-export async function quickItem(textIn) {
+export async function quickItem(textIn, price = null) {
   const m = textIn.trim().match(/^(\d{1,3}(?:[.,]\d{1,2})?)\s+(.+)$/), name = (m ? m[2] : textIn).trim();
   if (!name) return;
   const same = D.market.find(i => !i.ok && plain(i.name) === plain(name)), qty = m ? +m[1].replace(',', '.') || 1 : 1;
-  if (same) { await save('market', { ...same, qty: Math.round(((same.qty || 1) + qty) * 100) / 100 }); return toast('Quantidade somada ao item da lista'); }
-  await save('market', { name, qty, price: null, sector: guessSector(name), ok: false });
+  if (same) { await save('market', { ...same, qty: Math.round(((same.qty || 1) + qty) * 100) / 100, price: price || same.price }); return toast('Quantidade somada ao item da lista'); }
+  await save('market', { name, qty, price, sector: guessSector(name), ok: false });
 }
 export async function dropItem(id) {
   const i = get('market', id), p = i.stockId && get('stock', i.stockId), ops = [['market', null, id]];
